@@ -1,0 +1,471 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Domain & Email Trust Posture Audit API",
+    "description": "\n**Audit any public domain's email spoofing defenses, DNS hardening, registration health and TLS posture in one call — get a deterministic 0–100 `trust_risk_score`, a `risk_band`, typed verdicts and prioritized remediation for security teams, MSPs, procurement and AI agents.**\n\nDomain & Email Trust Posture Audit sits on top of three **public, keyless, free data sources**:\nGoogle Public DNS-over-HTTPS (`dns.google/resolve`), RDAP (`rdap.org/domain/{domain}`) and\ncrt.sh Certificate Transparency search. Instead of dumping raw DNS records, it evaluates the domain\nagainst a fixed scoring model and returns a **decision**:\n\n- **`trust_risk_score` (0–100)** + `risk_band` (`critical` 80–100 · `high` 60–79 · `medium` 40–59 · `low` 20–39 · `minimal` 0–19)\n  with an auditable `score_breakdown.components`:\n  `score = min(100, email_auth + dns_security + registration + tls)`\n  - **`email_auth` (0–45)** — SPF (missing 20 · multiple/perm-error 18 · `+all` 20 · `?all` 12 · no `all` 8 ·\n    `~all` 5 · `-all` 0 · >10 lookups +4) + DMARC (missing 20 · invalid 14 · `p=none` 12 · `p=quarantine` 4 ·\n    `p=reject` 0 · `pct<100` +2) + MX (missing 5) — BIMI reported, 0 points.\n  - **`dns_security` (0–20)** — CAA (missing 8 · no `issue` tag 4 · present 0) + DNSSEC from RDAP\n    `secureDNS.delegationSigned` (unsigned 12 · signed 0).\n  - **`registration` (0–20)** — RDAP expiry (expired 14 · ≤30 d 13 · ≤60 d 11 · ≤90 d 8 · ≤180 d 4 · ≤365 d 1) +\n    transfer lock (missing 6) · domain not found in RDAP 20 · pendingDelete/redemption 20.\n  - **`tls` (0–15)** — crt.sh CT-log summary of the latest certificate `not_after` (expired 15 · ≤7 d 12 ·\n    ≤14 d 9 · ≤30 d 5 · >30 d 0 · no certificates 8 · unavailable/skipped 0).\n- **`email_auth`** — typed SPF / DMARC / MX / BIMI verdicts (`pass` / `warn` / `fail`), parsed policy\n  (`policy_strength`, `p=` policy, `rua`, `includes`, lookup count), grade (`A`–`F`) and recommendations.\n- **`dns_security`** — CAA `issue` / `issuewild` / `iodef` and DNSSEC delegation status.\n- **`registration`** — registrar, created/updated/expires timestamps, `days_until_expiry`,\n  `expiry_urgency`, `status_codes`, `transfer_lock`, `delete_lock`, DNSSEC delegation flag.\n- **`tls_summary`** — certificate count, unique issuers, latest expiry `not_after`, days left, latest issuer.\n- **`issues[]`** — every finding with `code`, `severity` (`critical` / `high` / `medium` / `low` / `info`),\n  `category`, `title`, `detail`, `remediation`, `points`; plus ordered `remediation_steps[]`.\n- **Batch + CI gate** — `/v1/batch-audit` audits up to 20 domains, ranks them by risk and returns\n  `ci_should_fail`, `ci_exit_code`, `ci_reasons[]` so a pipeline or agent can branch on one boolean.\n- **Fast email-only check** — `/v1/email-auth-check` runs only the DNS lookups (SPF / DMARC / MX / BIMI)\n  for a sub-second spoofing-defense check (no RDAP, no crt.sh).\n\n### Endpoints\n\n| Method | Path | operationId (MCP tool name) | Purpose |\n| --- | --- | --- | --- |\n| GET | `/health` | `health_check` | Liveness probe |\n| GET | `/` | `service_index` | Service metadata, scoring model, endpoint list |\n| GET | `/v1/domain-audit` | `domain_trust_audit` | Full domain trust audit (DNS + RDAP + TLS) |\n| GET | `/v1/batch-audit` | `domain_trust_batch_audit` | Up to 20 domains, risk-ranked + CI/CD gate |\n| GET | `/v1/email-auth-check` | `domain_email_auth_check` | Fast SPF/DMARC/MX/BIMI spoofing-defense check |\n\n### Security and honest limits\n\n- **SSRF guard** — input must be a valid public fully-qualified domain. IP literals (IPv4/IPv6), single-label\n  names, `localhost`, and `.local` / `.internal` / `.home.arpa` / `.lan` / `.corp` / `.arpa` / `.test` /\n  `.invalid` / `.onion` suffixes are rejected with HTTP 422. The API never fetches arbitrary URLs.\n- **Source isolation** — every source is isolated: a DNS, RDAP or crt.sh failure is recorded in\n  `evidence.lookup_errors` and contributes 0 points instead of failing the audit. crt.sh is best-effort\n  with a timeout and returns `tls_summary.status: unavailable` when slow.\n- **Informational only** — not a security guarantee, audit opinion or certification. Public DNS and RDAP\n  data are third-party and cached (TTL). Verify material findings before acting. Independent tool, not\n  affiliated with Google, ICANN/rdap.org, crt.sh or any registry.\n- **Reference date** — pass `as_of=YYYY-MM-DD` to pin the date used for expiry / certificate D-day math\n  (default: today UTC).\n",
+    "contact": {
+      "name": "Domain & Email Trust Posture Audit API"
+    },
+    "license": {
+      "name": "Commercial API - RapidAPI / API.market listing"
+    },
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "Current host (RapidAPI / API.market gateway or direct deployment)"
+    }
+  ],
+  "paths": {
+    "/": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Service index",
+        "description": "Service metadata, version, endpoint list, scoring model and usage notes.",
+        "operationId": "service_index",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Service Index"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Health check",
+        "description": "Liveness probe. Returns status, service name, version and the live source list.",
+        "operationId": "health_check",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Health Check"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/domain-audit": {
+      "get": {
+        "tags": [
+          "domain-audit"
+        ],
+        "summary": "Full domain trust posture audit (email auth, DNS security, registration, TLS)",
+        "description": "Audit one public domain. Runs DNS-over-HTTPS lookups (MX, TXT, _dmarc TXT, _bimi/default._bimi TXT, CAA, NS, A, AAAA), an RDAP registry lookup (expiry, registrar, status codes, DNSSEC delegationSigned) and — unless include_tls=false — a best-effort crt.sh Certificate Transparency summary. Returns `trust_risk_score` (0-100), `risk_band`, `email_auth` (SPF/DMARC/MX/BIMI verdicts + grade + recommendations), `dns_security` (CAA + DNSSEC), `registration` (expiry D-day, transfer lock, status), `tls_summary`, `issues[]` and `remediation_steps[]`. Upstream failures are isolated per source. Input must be a public domain — IP literals, localhost and internal/reserved suffixes are rejected (422). Pass `as_of=YYYY-MM-DD` to pin the expiry/certificate reference date.",
+        "operationId": "domain_trust_audit",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "description": "Public domain name to audit (no scheme/port/path), e.g. `github.com`, `google.com`, `example.com`. IDN is converted to punycode.",
+              "examples": [
+                "github.com"
+              ],
+              "title": "Domain"
+            },
+            "description": "Public domain name to audit (no scheme/port/path), e.g. `github.com`, `google.com`, `example.com`. IDN is converted to punycode."
+          },
+          {
+            "name": "include_tls",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "When true (default), query crt.sh for a Certificate Transparency TLS certificate summary. Set false for a fast DNS+RDAP-only audit.",
+              "default": true,
+              "title": "Include Tls"
+            },
+            "description": "When true (default), query crt.sh for a Certificate Transparency TLS certificate summary. Set false for a fast DNS+RDAP-only audit."
+          },
+          {
+            "name": "as_of",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Reference date for registration-expiry and certificate-expiry D-day math (YYYY-MM-DD). Default: today (UTC).",
+              "examples": [
+                "2026-12-23"
+              ],
+              "title": "As Of"
+            },
+            "description": "Reference date for registration-expiry and certificate-expiry D-day math (YYYY-MM-DD). Default: today (UTC)."
+          },
+          {
+            "name": "X-RapidAPI-Proxy-Secret",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Rapidapi-Proxy-Secret"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full domain trust audit: score, components, issues and remediation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Domain Trust Audit"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/batch-audit": {
+      "get": {
+        "tags": [
+          "batch-audit"
+        ],
+        "summary": "Batch audit up to 20 domains, risk-ranked, with a CI/CD gate",
+        "description": "Audit up to 20 domains in one call. Pass `domains` as a comma- or newline-separated list. Each domain gets the `/v1/domain-audit` assessment; the response returns a risk-ranked summary (highest `trust_risk_score` first), per-domain key findings, `summary` counts (band distribution, max/mean score, worst domain, domains needing attention), `invalid_domains[]` and a CI/CD gate: `ci_should_fail` is true when any domain's band is in `fail_on_bands` (default `critical,high`), or its score is >= `fail_on_score` (default 80), or `fail_on_unresolved=true` and the domain does not resolve, or `fail_on_invalid=true` and the list contained an invalid domain. `ci_exit_code` (0/1) and `ci_reasons[]` make branching trivial for pipelines and AI agents.",
+        "operationId": "domain_trust_batch_audit",
+        "parameters": [
+          {
+            "name": "domains",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000,
+              "description": "Comma- or newline-separated public domains, up to 20 unique entries (e.g. `github.com,google.com,example.com`). Exact duplicates are removed and counted in summary.duplicates_removed.",
+              "examples": [
+                "github.com,google.com,example.com"
+              ],
+              "title": "Domains"
+            },
+            "description": "Comma- or newline-separated public domains, up to 20 unique entries (e.g. `github.com,google.com,example.com`). Exact duplicates are removed and counted in summary.duplicates_removed."
+          },
+          {
+            "name": "include_tls",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "When true (default), include the crt.sh TLS summary per domain. Set false for a much faster DNS+RDAP batch.",
+              "default": true,
+              "title": "Include Tls"
+            },
+            "description": "When true (default), include the crt.sh TLS summary per domain. Set false for a much faster DNS+RDAP batch."
+          },
+          {
+            "name": "fail_on_bands",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 120,
+              "description": "Comma-separated risk bands that fail the gate: critical, high, medium, low, minimal. An empty string disables the band check.",
+              "examples": [
+                "critical,high"
+              ],
+              "default": "critical,high",
+              "title": "Fail On Bands"
+            },
+            "description": "Comma-separated risk bands that fail the gate: critical, high, medium, low, minimal. An empty string disables the band check."
+          },
+          {
+            "name": "fail_on_score",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 0,
+              "description": "Fail the gate when any domain's trust_risk_score is >= this value (default 80).",
+              "default": 80,
+              "title": "Fail On Score"
+            },
+            "description": "Fail the gate when any domain's trust_risk_score is >= this value (default 80)."
+          },
+          {
+            "name": "fail_on_unresolved",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "When true, a domain that does not resolve (NXDOMAIN) or whose audit failed also fails the gate.",
+              "default": false,
+              "title": "Fail On Unresolved"
+            },
+            "description": "When true, a domain that does not resolve (NXDOMAIN) or whose audit failed also fails the gate."
+          },
+          {
+            "name": "fail_on_invalid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "When true (default), any invalid/rejected entry in `domains` (for example an IP address or internal host) fails the gate.",
+              "default": true,
+              "title": "Fail On Invalid"
+            },
+            "description": "When true (default), any invalid/rejected entry in `domains` (for example an IP address or internal host) fails the gate."
+          },
+          {
+            "name": "as_of",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Reference date for expiry D-day math (YYYY-MM-DD). Default: today (UTC).",
+              "examples": [
+                "2026-12-23"
+              ],
+              "title": "As Of"
+            },
+            "description": "Reference date for expiry D-day math (YYYY-MM-DD). Default: today (UTC)."
+          },
+          {
+            "name": "X-RapidAPI-Proxy-Secret",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Rapidapi-Proxy-Secret"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Risk-ranked per-domain summaries, summary counts, invalid domains and CI gate decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Domain Trust Batch Audit"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/email-auth-check": {
+      "get": {
+        "tags": [
+          "email-auth"
+        ],
+        "summary": "Fast SPF / DMARC / MX / BIMI spoofing-defense check for one domain",
+        "description": "High-speed email spoofing defense check using only DNS-over-HTTPS lookups at the domain apex and `_dmarc.<domain>` / `_bimi.<domain>` (falling back to `default._bimi.<domain>`): SPF record, DMARC policy, MX presence and BIMI. No RDAP and no crt.sh, so it returns in a handful of DNS queries. Returns `email_spoofing_risk_score` (0-100), `email_spoofing_risk` (low/moderate/elevated/high), `email_auth_grade` (A-F), `email_auth_status`, the full typed `email_auth` block, `issues[]` and `remediation_steps[]`.",
+        "operationId": "domain_email_auth_check",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "description": "Public domain name to check (no scheme/port/path), e.g. `github.com`. IDN is converted to punycode.",
+              "examples": [
+                "github.com"
+              ],
+              "title": "Domain"
+            },
+            "description": "Public domain name to check (no scheme/port/path), e.g. `github.com`. IDN is converted to punycode."
+          },
+          {
+            "name": "X-RapidAPI-Proxy-Secret",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Rapidapi-Proxy-Secret"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Email authentication verdicts, spoofing risk score, grade, issues and remediation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Domain Email Auth Check"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "health",
+      "description": "Liveness and service info"
+    },
+    {
+      "name": "domain-audit",
+      "description": "Full trust posture audit for one domain"
+    },
+    {
+      "name": "batch-audit",
+      "description": "Batch audit of up to 20 domains with a CI/CD gate"
+    },
+    {
+      "name": "email-auth",
+      "description": "Fast SPF/DMARC/MX/BIMI spoofing-defense check"
+    }
+  ]
+}

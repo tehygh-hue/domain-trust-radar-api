@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: domain-trust-radar-api
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.6
+      # Set this in the Render dashboard after creating the service, then paste the
+      # same value into RapidAPI's "Secret Headers" (X-RapidAPI-Proxy-Secret).
+      # Leaving it unset disables the gateway check.
+      - key: RAPIDAPI_PROXY_SECRET
+        sync: false
+      # In-process cache for DNS-over-HTTPS / RDAP responses (seconds). 0 disables.
+      - key: CACHE_TTL_SECONDS
+        value: "300"
+      # In-process cache for crt.sh certificate rows (seconds).
+      - key: CRT_SH_TTL_SECONDS
+        value: "900"
+      # Per-request upstream timeouts (seconds).
+      - key: DOH_TIMEOUT_SECONDS
+        value: "8"
+      - key: RDAP_TIMEOUT_SECONDS
+        value: "10"
+      - key: CRT_SH_TIMEOUT_SECONDS
+        value: "15"
