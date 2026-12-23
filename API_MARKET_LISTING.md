@@ -11,7 +11,7 @@ English listing copy for API.market (20% fee, same-day payout, auto-generated MC
 | **Category** | Security / Email Security & Domain Intelligence (secondary: Developer Tools, Compliance) |
 | **Tags** | domain audit, email security, spf, dmarc, bimi, mx, dkim, caa, dnssec, rdap, crt.sh, certificate transparency, tls, spoofing, phishing, domain expiry, security posture, ci/cd, mcp, ai-agent |
 | **OpenAPI spec** | `docs/openapi.json` (OpenAPI 3.1, stable operationIds) |
-| **Base URL for listing** | `https://domain-trust-radar-api.onrender.com` (replace with your Render URL) |
+| **Base URL for listing** | `https://domain-trust-radar-api.onrender.com` |
 | **Health check** | `GET /health` |
 | **Auth** | API.market managed key (the header API.market shows in your dashboard, e.g. `Authorization: Bearer $API_MARKET_KEY`) |
 

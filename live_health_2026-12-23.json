@@ -1,0 +1,1 @@
+{"status":"ok","service":"domain-trust-radar","version":"1.0.0","sources":["dns.google (DNS-over-HTTPS: /resolve?name={name}&type={type})","rdap.org (RDAP: /domain/{domain} → registry RDAP JSON)","crt.sh (Certificate Transparency: /?q=%25.{domain}&output=json, best-effort)"]}
