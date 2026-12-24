@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Domain & Email Trust Posture Audit API",
-    "description": "\n**Audit any public domain's email spoofing defenses, DNS hardening, registration health and TLS posture in one call — get a deterministic 0–100 `trust_risk_score`, a `risk_band`, typed verdicts and prioritized remediation for security teams, MSPs, procurement and AI agents.**\n\nDomain & Email Trust Posture Audit sits on top of three **public, keyless, free data sources**:\nGoogle Public DNS-over-HTTPS (`dns.google/resolve`), RDAP (`rdap.org/domain/{domain}`) and\ncrt.sh Certificate Transparency search. Instead of dumping raw DNS records, it evaluates the domain\nagainst a fixed scoring model and returns a **decision**:\n\n- **`trust_risk_score` (0–100)** + `risk_band` (`critical` 80–100 · `high` 60–79 · `medium` 40–59 · `low` 20–39 · `minimal` 0–19)\n  with an auditable `score_breakdown.components`:\n  `score = min(100, email_auth + dns_security + registration + tls)`\n  - **`email_auth` (0–45)** — SPF (missing 20 · multiple/perm-error 18 · `+all` 20 · `?all` 12 · no `all` 8 ·\n    `~all` 5 · `-all` 0 · >10 lookups +4) + DMARC (missing 20 · invalid 14 · `p=none` 12 · `p=quarantine` 4 ·\n    `p=reject` 0 · `pct<100` +2) + MX (missing 5) — BIMI reported, 0 points.\n  - **`dns_security` (0–20)** — CAA (missing 8 · no `issue` tag 4 · present 0) + DNSSEC from RDAP\n    `secureDNS.delegationSigned` (unsigned 12 · signed 0).\n  - **`registration` (0–20)** — RDAP expiry (expired 14 · ≤30 d 13 · ≤60 d 11 · ≤90 d 8 · ≤180 d 4 · ≤365 d 1) +\n    transfer lock (missing 6) · domain not found in RDAP 20 · pendingDelete/redemption 20.\n  - **`tls` (0–15)** — crt.sh CT-log summary of the latest certificate `not_after` (expired 15 · ≤7 d 12 ·\n    ≤14 d 9 · ≤30 d 5 · >30 d 0 · no certificates 8 · unavailable/skipped 0).\n- **`email_auth`** — typed SPF / DMARC / MX / BIMI verdicts (`pass` / `warn` / `fail`), parsed policy\n  (`policy_strength`, `p=` policy, `rua`, `includes`, lookup count), grade (`A`–`F`) and recommendations.\n- **`dns_security`** — CAA `issue` / `issuewild` / `iodef` and DNSSEC delegation status.\n- **`registration`** — registrar, created/updated/expires timestamps, `days_until_expiry`,\n  `expiry_urgency`, `status_codes`, `transfer_lock`, `delete_lock`, DNSSEC delegation flag.\n- **`tls_summary`** — certificate count, unique issuers, latest expiry `not_after`, days left, latest issuer.\n- **`issues[]`** — every finding with `code`, `severity` (`critical` / `high` / `medium` / `low` / `info`),\n  `category`, `title`, `detail`, `remediation`, `points`; plus ordered `remediation_steps[]`.\n- **Batch + CI gate** — `/v1/batch-audit` audits up to 20 domains, ranks them by risk and returns\n  `ci_should_fail`, `ci_exit_code`, `ci_reasons[]` so a pipeline or agent can branch on one boolean.\n- **Fast email-only check** — `/v1/email-auth-check` runs only the DNS lookups (SPF / DMARC / MX / BIMI)\n  for a sub-second spoofing-defense check (no RDAP, no crt.sh).\n\n### Endpoints\n\n| Method | Path | operationId (MCP tool name) | Purpose |\n| --- | --- | --- | --- |\n| GET | `/health` | `health_check` | Liveness probe |\n| GET | `/` | `service_index` | Service metadata, scoring model, endpoint list |\n| GET | `/v1/domain-audit` | `domain_trust_audit` | Full domain trust audit (DNS + RDAP + TLS) |\n| GET | `/v1/batch-audit` | `domain_trust_batch_audit` | Up to 20 domains, risk-ranked + CI/CD gate |\n| GET | `/v1/email-auth-check` | `domain_email_auth_check` | Fast SPF/DMARC/MX/BIMI spoofing-defense check |\n\n### Security and honest limits\n\n- **SSRF guard** — input must be a valid public fully-qualified domain. IP literals (IPv4/IPv6), single-label\n  names, `localhost`, and `.local` / `.internal` / `.home.arpa` / `.lan` / `.corp` / `.arpa` / `.test` /\n  `.invalid` / `.onion` suffixes are rejected with HTTP 422. The API never fetches arbitrary URLs.\n- **Source isolation** — every source is isolated: a DNS, RDAP or crt.sh failure is recorded in\n  `evidence.lookup_errors` and contributes 0 points instead of failing the audit. crt.sh is best-effort\n  with a timeout and returns `tls_summary.status: unavailable` when slow.\n- **Informational only** — not a security guarantee, audit opinion or certification. Public DNS and RDAP\n  data are third-party and cached (TTL). Verify material findings before acting. Independent tool, not\n  affiliated with Google, ICANN/rdap.org, crt.sh or any registry.\n- **Reference date** — pass `as_of=YYYY-MM-DD` to pin the date used for expiry / certificate D-day math\n  (default: today UTC).\n",
+    "description": "\n**Audit any public domain's email spoofing defenses, DNS hardening, registration health and TLS posture in one call — get a deterministic 0–100 `trust_risk_score`, a `risk_band`, typed verdicts and prioritized remediation for security teams, MSPs, procurement and AI agents.**\n\nDomain & Email Trust Posture Audit sits on top of three **public, keyless, free data sources**:\nGoogle Public DNS-over-HTTPS (`dns.google/resolve`), RDAP (`rdap.org/domain/{domain}`) and\ncrt.sh Certificate Transparency search. Instead of dumping raw DNS records, it evaluates the domain\nagainst a fixed scoring model and returns a **decision**:\n\n- **`trust_risk_score` (0–100)** + `risk_band` (`critical` 80–100 · `high` 60–79 · `medium` 40–59 · `low` 20–39 · `minimal` 0–19)\n  with an auditable `score_breakdown.components`:\n  `score = min(100, email_auth + dns_security + registration + tls)`\n  - **`email_auth` (0–45)** — SPF (missing 20 · multiple/perm-error 18 · `+all` 20 · `?all` 12 · no `all` 8 ·\n    `~all` 5 · `-all` 0 · >10 lookups +4) + DMARC (missing 20 · invalid 14 · `p=none` 12 · `p=quarantine` 4 ·\n    `p=reject` 0 · `pct<100` +2) + MX (missing 5) — BIMI reported, 0 points.\n  - **`dns_security` (0–20)** — CAA (missing 8 · no `issue` tag 4 · present 0) + DNSSEC from RDAP\n    `secureDNS.delegationSigned` (unsigned 12 · signed 0).\n  - **`registration` (0–20)** — RDAP expiry of the registrable domain (expired 14 · ≤30 d 13 · ≤60 d 11 · ≤90 d 8 · ≤180 d 4 · ≤365 d 1) +\n    transfer lock (missing 6) · domain not found in RDAP 20 · pendingDelete/redemption 20 · TLD without RDAP service → unavailable 0.\n  - **`tls` (0–15)** — expiry of the live TLS certificate or the newest unexpired CT-log entry (expired 15 · ≤7 d 12 ·\n    ≤14 d 9 · ≤30 d 5 · >30 d 0 · no certificates 8 · partial/unavailable/skipped 0). When crt.sh fails or its\n    rows are stale, a direct TLS handshake fallback (cached) is used; partial CT data never produces a false TLS_EXPIRED.\n- **`email_auth`** — typed SPF / DMARC / MX / BIMI verdicts (`pass` / `warn` / `fail`), parsed policy\n  (`policy_strength`, `p=` policy, `rua`, `includes`, lookup count), grade (`A`–`F`) and recommendations.\n- **`dns_security`** — CAA `issue` / `issuewild` / `iodef` and DNSSEC delegation status.\n- **`registration`** — registrar, created/updated/expires timestamps, `days_until_expiry`,\n  `expiry_urgency`, `status_codes`, `transfer_lock`, `delete_lock`, DNSSEC delegation flag.\n- **`tls_summary`** — certificate count, unique issuers, latest expiry `not_after`, days left, latest issuer.\n- **`issues[]`** — every finding with `code`, `severity` (`critical` / `high` / `medium` / `low` / `info`),\n  `category`, `title`, `detail`, `remediation`, `points`; plus ordered `remediation_steps[]`.\n- **Batch + CI gate** — `/v1/batch-audit` audits up to 20 domains, ranks them by risk and returns\n  `ci_should_fail`, `ci_exit_code`, `ci_reasons[]` so a pipeline or agent can branch on one boolean.\n- **Fast email-only check** — `/v1/email-auth-check` runs only the DNS lookups (SPF / DMARC / MX / BIMI)\n  for a sub-second spoofing-defense check (no RDAP, no crt.sh).\n\n### Endpoints\n\n| Method | Path | operationId (MCP tool name) | Purpose |\n| --- | --- | --- | --- |\n| GET | `/health` | `health_check` | Liveness probe |\n| GET | `/` | `service_index` | Service metadata, scoring model, endpoint list |\n| GET | `/v1/domain-audit` | `domain_trust_audit` | Full domain trust audit (DNS + RDAP + TLS) |\n| GET | `/v1/batch-audit` | `domain_trust_batch_audit` | Up to 20 domains, risk-ranked + CI/CD gate |\n| GET | `/v1/email-auth-check` | `domain_email_auth_check` | Fast SPF/DMARC/MX/BIMI spoofing-defense check |\n\n### Security and honest limits\n\n- **SSRF guard** — input must be a valid public fully-qualified domain. IP literals (IPv4/IPv6), single-label\n  names, `localhost`, and `.local` / `.internal` / `.home.arpa` / `.lan` / `.corp` / `.arpa` / `.test` /\n  `.invalid` / `.onion` suffixes are rejected with HTTP 422. The API never fetches arbitrary URLs.\n- **Source isolation** — every source is isolated: a DNS, RDAP or crt.sh failure is recorded in\n  `evidence.lookup_errors` and contributes 0 points instead of failing the audit. crt.sh is best-effort\n  with a timeout and returns `tls_summary.status: unavailable` when slow.\n- **Informational only** — not a security guarantee, audit opinion or certification. Public DNS and RDAP\n  data are third-party and cached (TTL). Verify material findings before acting. Independent tool, not\n  affiliated with Google, ICANN/rdap.org, crt.sh or any registry.\n- **Reference date** — pass `as_of=YYYY-MM-DD` to pin the date used for expiry / certificate D-day math\n  (default: today UTC).\n",
     "contact": {
       "name": "Domain & Email Trust Posture Audit API"
     },
@@ -28,13 +28,24 @@
         "operationId": "service_index",
         "responses": {
           "200": {
-            "description": "Successful Response",
+            "description": "Service index",
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Service Index"
+                },
+                "example": {
+                  "service": "domain-trust-radar",
+                  "name": "Domain & Email Trust Posture Audit API",
+                  "version": "1.0.0",
+                  "endpoints": [
+                    "GET /health",
+                    "GET /v1/domain-audit",
+                    "GET /v1/batch-audit",
+                    "GET /v1/email-auth-check"
+                  ]
                 }
               }
             }
@@ -52,13 +63,23 @@
         "operationId": "health_check",
         "responses": {
           "200": {
-            "description": "Successful Response",
+            "description": "Liveness probe",
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Health Check"
+                },
+                "example": {
+                  "status": "ok",
+                  "service": "domain-trust-radar",
+                  "version": "1.0.0",
+                  "sources": [
+                    "dns.google (DNS-over-HTTPS: /resolve?name={name}&type={type})",
+                    "rdap.org (RDAP: /domain/{domain} → registry RDAP JSON)",
+                    "crt.sh (Certificate Transparency: /?q=%25.{domain}&output=json, best-effort)"
+                  ]
                 }
               }
             }
@@ -151,6 +172,56 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Domain Trust Audit"
+                },
+                "example": {
+                  "api_version": "1.0.0",
+                  "service": "domain-trust-radar",
+                  "endpoint": "domain_trust_audit",
+                  "request_id": "a1b2c3d4e5f6",
+                  "generated_at": "2026-12-24T00:00:00Z",
+                  "domain": "github.com",
+                  "as_of": "2026-12-24",
+                  "domain_exists": true,
+                  "trust_risk_score": 21,
+                  "risk_band": "low",
+                  "email_auth": {
+                    "status": "strong",
+                    "grade": "B",
+                    "spoofing_risk": "moderate",
+                    "points": 5,
+                    "dmarc": {
+                      "found": true,
+                      "policy": "quarantine",
+                      "subdomain_policy": "reject",
+                      "inherited": false,
+                      "points": 0
+                    }
+                  },
+                  "dns_security": {
+                    "status": "weak",
+                    "points": 12
+                  },
+                  "registration": {
+                    "status": "registered",
+                    "days_until_expiry": 656,
+                    "points": 0,
+                    "looked_up_domain": "github.com",
+                    "is_subdomain": false
+                  },
+                  "tls_summary": {
+                    "status": "expiring_watch",
+                    "days_until_expiry": 19,
+                    "latest_expiry": "2027-01-11",
+                    "points": 5,
+                    "source": "ct"
+                  },
+                  "issues": [
+                    {
+                      "code": "DNSSEC_UNSIGNED",
+                      "severity": "medium",
+                      "points": 12
+                    }
+                  ]
                 }
               }
             }
@@ -307,6 +378,33 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Domain Trust Batch Audit"
+                },
+                "example": {
+                  "api_version": "1.0.0",
+                  "service": "domain-trust-radar",
+                  "endpoint": "domain_trust_batch_audit",
+                  "request_id": "b2c3d4e5f6a1",
+                  "generated_at": "2026-12-24T00:00:00Z",
+                  "items": [
+                    {
+                      "domain": "github.com",
+                      "domain_exists": true,
+                      "trust_risk_score": 21,
+                      "risk_band": "low",
+                      "tls_status": "expiring_watch",
+                      "registration_status": "registered"
+                    }
+                  ],
+                  "summary": {
+                    "requested": 1,
+                    "unique_domains": 1,
+                    "audited": 1,
+                    "max_score": 21,
+                    "worst_domain": "github.com"
+                  },
+                  "ci_should_fail": false,
+                  "ci_exit_code": 0,
+                  "ci_reasons": []
                 }
               }
             }
@@ -375,6 +473,29 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Domain Email Auth Check"
+                },
+                "example": {
+                  "api_version": "1.0.0",
+                  "service": "domain-trust-radar",
+                  "endpoint": "domain_email_auth_check",
+                  "request_id": "c3d4e5f6a1b2",
+                  "generated_at": "2026-12-24T00:00:00Z",
+                  "domain": "github.com",
+                  "email_spoofing_risk_score": 20,
+                  "email_spoofing_risk": "moderate",
+                  "email_auth_grade": "B",
+                  "email_auth_status": "partial",
+                  "email_auth": {
+                    "status": "partial",
+                    "grade": "B",
+                    "spoofing_risk": "moderate",
+                    "points": 9,
+                    "dmarc": {
+                      "policy": "quarantine",
+                      "subdomain_policy": "reject",
+                      "inherited": false
+                    }
+                  }
                 }
               }
             }

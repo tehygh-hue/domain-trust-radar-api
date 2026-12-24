@@ -51,10 +51,11 @@ against a fixed scoring model and returns a **decision**:
     `p=reject` 0 · `pct<100` +2) + MX (missing 5) — BIMI reported, 0 points.
   - **`dns_security` (0–20)** — CAA (missing 8 · no `issue` tag 4 · present 0) + DNSSEC from RDAP
     `secureDNS.delegationSigned` (unsigned 12 · signed 0).
-  - **`registration` (0–20)** — RDAP expiry (expired 14 · ≤30 d 13 · ≤60 d 11 · ≤90 d 8 · ≤180 d 4 · ≤365 d 1) +
-    transfer lock (missing 6) · domain not found in RDAP 20 · pendingDelete/redemption 20.
-  - **`tls` (0–15)** — crt.sh CT-log summary of the latest certificate `not_after` (expired 15 · ≤7 d 12 ·
-    ≤14 d 9 · ≤30 d 5 · >30 d 0 · no certificates 8 · unavailable/skipped 0).
+  - **`registration` (0–20)** — RDAP expiry of the registrable domain (expired 14 · ≤30 d 13 · ≤60 d 11 · ≤90 d 8 · ≤180 d 4 · ≤365 d 1) +
+    transfer lock (missing 6) · domain not found in RDAP 20 · pendingDelete/redemption 20 · TLD without RDAP service → unavailable 0.
+  - **`tls` (0–15)** — expiry of the live TLS certificate or the newest unexpired CT-log entry (expired 15 · ≤7 d 12 ·
+    ≤14 d 9 · ≤30 d 5 · >30 d 0 · no certificates 8 · partial/unavailable/skipped 0). When crt.sh fails or its
+    rows are stale, a direct TLS handshake fallback (cached) is used; partial CT data never produces a false TLS_EXPIRED.
 - **`email_auth`** — typed SPF / DMARC / MX / BIMI verdicts (`pass` / `warn` / `fail`), parsed policy
   (`policy_strength`, `p=` policy, `rua`, `includes`, lookup count), grade (`A`–`F`) and recommendations.
 - **`dns_security`** — CAA `issue` / `issuewild` / `iodef` and DNSSEC delegation status.
@@ -92,6 +93,103 @@ against a fixed scoring model and returns a **decision**:
 - **Reference date** — pass `as_of=YYYY-MM-DD` to pin the date used for expiry / certificate D-day math
   (default: today UTC).
 """
+
+
+# OpenAPI media-type level response examples (reviewer/also-worth-doing note 2026-12-24)
+ROOT_RESPONSE_EXAMPLE = {
+    "service": API_NAME,
+    "name": "Domain & Email Trust Posture Audit API",
+    "version": "1.0.0",
+    "endpoints": ["GET /health", "GET /v1/domain-audit", "GET /v1/batch-audit", "GET /v1/email-auth-check"],
+}
+HEALTH_RESPONSE_EXAMPLE = {
+    "status": "ok",
+    "service": "domain-trust-radar",
+    "version": "1.0.0",
+    "sources": SOURCES,
+}
+DOMAIN_AUDIT_RESPONSE_EXAMPLE = {
+    "api_version": "1.0.0",
+    "service": "domain-trust-radar",
+    "endpoint": "domain_trust_audit",
+    "request_id": "a1b2c3d4e5f6",
+    "generated_at": "2026-12-24T00:00:00Z",
+    "domain": "github.com",
+    "as_of": "2026-12-24",
+    "domain_exists": True,
+    "trust_risk_score": 21,
+    "risk_band": "low",
+    "email_auth": {
+        "status": "strong",
+        "grade": "B",
+        "spoofing_risk": "moderate",
+        "points": 5,
+        "dmarc": {
+            "found": True,
+            "policy": "quarantine",
+            "subdomain_policy": "reject",
+            "inherited": False,
+            "inherited_from": None,
+            "points": 0,
+        },
+    },
+    "dns_security": {"status": "weak", "points": 12},
+    "registration": {
+        "status": "registered",
+        "days_until_expiry": 656,
+        "points": 0,
+        "looked_up_domain": "github.com",
+        "is_subdomain": False,
+    },
+    "tls_summary": {
+        "status": "expiring_watch",
+        "days_until_expiry": 19,
+        "latest_expiry": "2027-01-11",
+        "points": 5,
+        "source": "ct",
+    },
+    "issues": [{"code": "DNSSEC_UNSIGNED", "severity": "medium", "points": 12}],
+}
+BATCH_AUDIT_RESPONSE_EXAMPLE = {
+    "api_version": "1.0.0",
+    "service": "domain-trust-radar",
+    "endpoint": "domain_trust_batch_audit",
+    "request_id": "b2c3d4e5f6a1",
+    "generated_at": "2026-12-24T00:00:00Z",
+    "items": [
+        {
+            "domain": "github.com",
+            "domain_exists": True,
+            "trust_risk_score": 21,
+            "risk_band": "low",
+            "tls_status": "expiring_watch",
+            "registration_status": "registered",
+        }
+    ],
+    "summary": {"requested": 1, "unique_domains": 1, "audited": 1, "max_score": 21, "worst_domain": "github.com"},
+    "ci_should_fail": False,
+    "ci_exit_code": 0,
+    "ci_reasons": [],
+}
+EMAIL_AUTH_RESPONSE_EXAMPLE = {
+    "api_version": "1.0.0",
+    "service": "domain-trust-radar",
+    "endpoint": "domain_email_auth_check",
+    "request_id": "c3d4e5f6a1b2",
+    "generated_at": "2026-12-24T00:00:00Z",
+    "domain": "github.com",
+    "email_spoofing_risk_score": 20,
+    "email_spoofing_risk": "moderate",
+    "email_auth_grade": "B",
+    "email_auth_status": "partial",
+    "email_auth": {
+        "status": "partial",
+        "grade": "B",
+        "spoofing_risk": "moderate",
+        "points": 9,
+        "dmarc": {"policy": "quarantine", "subdomain_policy": "reject", "inherited": False},
+    },
+}
 
 app = FastAPI(
     title="Domain & Email Trust Posture Audit API",
@@ -181,6 +279,9 @@ def _split_csv(value: str | None) -> list[str]:
     summary="Service index",
     operation_id="service_index",
     description="Service metadata, version, endpoint list, scoring model and usage notes.",
+    responses={
+        200: {"description": "Service index", "content": {"application/json": {"example": ROOT_RESPONSE_EXAMPLE}}}
+    },
 )
 def root() -> dict[str, Any]:
     return {
@@ -216,6 +317,9 @@ def root() -> dict[str, Any]:
     summary="Health check",
     operation_id="health_check",
     description="Liveness probe. Returns status, service name, version and the live source list.",
+    responses={
+        200: {"description": "Liveness probe", "content": {"application/json": {"example": HEALTH_RESPONSE_EXAMPLE}}}
+    },
 )
 def health() -> dict[str, Any]:
     return {
@@ -243,6 +347,12 @@ def health() -> dict[str, Any]:
     ),
     dependencies=[Depends(verify_proxy_secret)],
     response_description="Full domain trust audit: score, components, issues and remediation.",
+    responses={
+        200: {
+            "description": "Full domain trust audit: score, components, issues and remediation.",
+            "content": {"application/json": {"example": DOMAIN_AUDIT_RESPONSE_EXAMPLE}},
+        }
+    },
 )
 def domain_audit(
     domain: str = Query(
@@ -287,6 +397,12 @@ def domain_audit(
     ),
     dependencies=[Depends(verify_proxy_secret)],
     response_description="Risk-ranked per-domain summaries, summary counts, invalid domains and CI gate decision.",
+    responses={
+        200: {
+            "description": "Risk-ranked per-domain summaries, summary counts, invalid domains and CI gate decision.",
+            "content": {"application/json": {"example": BATCH_AUDIT_RESPONSE_EXAMPLE}},
+        }
+    },
 )
 def batch_audit_endpoint(
     domains: str = Query(
@@ -367,6 +483,12 @@ def batch_audit_endpoint(
     ),
     dependencies=[Depends(verify_proxy_secret)],
     response_description="Email authentication verdicts, spoofing risk score, grade, issues and remediation.",
+    responses={
+        200: {
+            "description": "Email authentication verdicts, spoofing risk score, grade, issues and remediation.",
+            "content": {"application/json": {"example": EMAIL_AUTH_RESPONSE_EXAMPLE}},
+        }
+    },
 )
 def email_auth_endpoint(
     domain: str = Query(

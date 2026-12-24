@@ -177,6 +177,10 @@ SCORING_MODEL: dict[str, Any] = {
         "DMARC p=none is monitoring only (12) and is not an enforcement policy.",
         "BIMI is informational and contributes 0 points.",
         "When include_tls=false, tls contributes 0 and score_breakdown.max_applicable is 85.",
+        "DMARC inheritance: a subdomain without its own _dmarc record uses its organizational domain's sp policy (or p when sp is absent); the dmarc block is flagged inherited=true with inherited_from and policy_source.",
+        "SPF mechanisms may carry a qualifier prefix (+ - ~ ?); +include: is parsed like include: for includes list and the 10-lookup estimate.",
+        "TLS expiry is judged from the live TLS certificate or the newest unexpired CT entry; when CT data is partial/stale and no live handshake succeeds, tls_summary.status is unavailable with 0 points (never a false TLS_EXPIRED).",
+        "RDAP is queried for the registrable domain; a DNS-registered domain whose TLD has no RDAP service returns registration.status unavailable with 0 points (not DOMAIN_NOT_FOUND).",
     ],
 }
 
@@ -282,6 +286,72 @@ def normalize_domain(raw: str) -> str:
 # --------------------------------------------------------------------------- #
 # small helpers
 # --------------------------------------------------------------------------- #
+# Common two-label public suffixes (compact Public Suffix List subset for registrable-domain math).
+_MULTI_LABEL_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.nz", "net.nz", "org.nz", "co.kr", "or.kr", "go.kr",
+        "com.br", "net.br", "org.br", "gov.br", "com.cn", "net.cn", "org.cn", "gov.cn",
+        "com.tw", "org.tw", "com.hk", "com.sg", "co.in", "net.in", "org.in", "gov.in",
+        "com.mx", "com.tr", "co.za", "com.ar", "com.co", "com.pe", "com.my", "com.ph",
+        "com.vn", "co.id", "co.th", "com.ua", "com.pl", "co.il", "com.ru", "org.ru",
+        "com.es", "com.pt", "com.gr", "com.ng", "com.eg", "com.sa", "com.pk", "com.bd",
+        "co.ae", "com.ro",
+    }
+)
+
+
+def registrable_domain(domain: str) -> str:
+    """Return the organizational (registrable) domain: eTLD+1, e.g. docs.github.com -> github.com."""
+    labels = [lbl for lbl in domain.lower().strip(".").split(".") if lbl]
+    if len(labels) <= 2:
+        return ".".join(labels)
+    if ".".join(labels[-2:]) in _MULTI_LABEL_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def _inherited_dmarc_block(parent_block: dict[str, Any], parent_record: str, org_domain: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Build the DMARC block a subdomain inherits from its organizational domain.
+
+    DMARC RFC 7489: a subdomain without its own record falls back to the org domain's ``sp=``
+    policy (or ``p=`` when ``sp`` is absent).
+    """
+    parent_policy = parent_block.get("policy")
+    sp = parent_block.get("subdomain_policy")
+    effective = sp or parent_policy
+    source = "sp" if sp else "p"
+    pct = parent_block.get("pct")
+    if effective not in ("none", "quarantine", "reject"):
+        effective = parent_policy if parent_policy in ("none", "quarantine", "reject") else "none"
+        source = "p"
+    synth = f"v=DMARC1; p={effective}" + (f"; pct={pct}" if pct is not None else "")
+    eff_block, eff_issues = evaluate_dmarc([synth])
+    eff_block.update(
+        {
+            "record": parent_record,
+            "inherited": True,
+            "inherited_from": org_domain,
+            "policy_source": source,
+            "parent_policy": parent_policy,
+            "parent_subdomain_policy": sp,
+            "pct": pct,
+            "rua": parent_block.get("rua", []),
+            "ruf": parent_block.get("ruf", []),
+            "enforced": effective in ("quarantine", "reject") and pct == 100,
+            "message": (
+                f"DMARC inherited from {org_domain} ({source}={effective}) — no DMARC record on the subdomain."
+                + (f" pct={pct}." if pct is not None and pct < 100 else "")
+            ),
+        }
+    )
+    # keep policy = effective policy so top-level risk/grade reflects what receivers apply
+    eff_block["policy"] = effective
+    return eff_block, eff_issues
+
+
 def band_for(score: int) -> str:
     if score >= 80:
         return BAND_CRITICAL
@@ -450,21 +520,23 @@ def evaluate_spf(txt_values: list[str]) -> tuple[dict[str, Any], list[dict[str, 
     qualifier: str | None = None
     for tok in tokens:
         low = tok.lower()
-        if low.startswith(("include:", "a:", "mx:", "ptr:", "exists:")):
-            mechanism, _, arg = low.partition(":")
-            if mechanism == "include":
-                includes.append(arg)
-            lookup_count += 1
-        elif low.startswith("redirect="):
-            lookup_count += 1
-        elif low in ("a", "mx", "ptr") or low.startswith(("a/", "mx/", "ptr/")):
-            lookup_count += 1
-
+        # RFC 7208: every mechanism may carry a qualifier prefix (+ - ~ ?). Strip it first so
+        # "+include:spf.example.com" (bbc.co.uk style) is parsed like "include:...".
         q = ""
         mech = low
         if mech and mech[0] in "+-~?":
             q = mech[0]
             mech = mech[1:]
+        if mech.startswith(("include:", "a:", "mx:", "ptr:", "exists:")):
+            mechanism, _, arg = mech.partition(":")
+            if mechanism == "include":
+                includes.append(arg)
+            lookup_count += 1
+        elif mech.startswith("redirect="):
+            lookup_count += 1
+        elif mech in ("a", "mx", "ptr") or mech.startswith(("a/", "mx/", "ptr/")):
+            lookup_count += 1
+
         if mech == "all" and all_mechanism is None:
             qualifier = q or "+"
             all_mechanism = qualifier + "all"
@@ -896,9 +968,15 @@ def evaluate_email_auth(
     bimi_values: list[str],
     bimi_selector: str | None,
     mx_doh: dict[str, Any] | None,
+    inherited_dmarc: tuple[dict[str, Any], list[dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     spf, spf_issues = evaluate_spf(txt_values)
-    dmarc, dmarc_issues = evaluate_dmarc(dmarc_values)
+    if inherited_dmarc is not None:
+        dmarc, dmarc_issues = inherited_dmarc
+    else:
+        dmarc, dmarc_issues = evaluate_dmarc(dmarc_values)
+        dmarc.setdefault("inherited", False)
+        dmarc.setdefault("inherited_from", None)
     mx, mx_issues = evaluate_mx(mx_doh)
     bimi = evaluate_bimi(bimi_values, bimi_selector)
 
@@ -1399,7 +1477,17 @@ def evaluate_tls(
     as_of: date,
     include_tls: bool,
     error: str | None,
+    live_cert: dict[str, Any] | None = None,
+    live_error: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+    """Summarize TLS certificate expiry.
+
+    Reviewer note 2026-12-24:
+      * judge expiry from the live TLS certificate, or from the newest unexpired entry across all CT
+        results (never from an old/expired CT row);
+      * return ``unavailable`` (0 points) when the CT data is partial/stale or crt.sh failed and no
+        live fallback could be obtained.
+    """
     issues: list[dict[str, Any]] = []
     zero: dict[str, Any] = {
         "status": "skipped",
@@ -1413,6 +1501,9 @@ def evaluate_tls(
         "latest_issuer": None,
         "latest_common_name": None,
         "issuers": [],
+        "source": None,
+        "ct_certificate_count": 0,
+        "ct_data_partial": False,
         "verdict": "skipped",
         "points": 0,
         "message": "TLS summary skipped (include_tls=false).",
@@ -1421,15 +1512,144 @@ def evaluate_tls(
     if not include_tls:
         return zero, issues, 0
 
-    if error is not None or crt_rows is None:
+    parsed: list[dict[str, Any]] = []
+    if error is None and crt_rows is not None:
+        for row in crt_rows:
+            if not isinstance(row, dict):
+                continue
+            nb = _date_only(row.get("not_before"))
+            na = _date_only(row.get("not_after"))
+            if na is None:
+                continue
+            parsed.append(
+                {
+                    "issuer": str(row.get("issuer_name") or "unknown"),
+                    "common_name": str(row.get("common_name") or ""),
+                    "not_before": nb,
+                    "not_after": na,
+                }
+            )
+
+    unexpired = [c for c in parsed if c["not_after"] >= as_of]
+    ct_partial = bool(error is not None or crt_rows is None or (parsed and not unexpired))
+
+    live_latest: dict[str, Any] | None = None
+    if isinstance(live_cert, dict) and live_cert.get("not_after"):
+        try:
+            live_na = date.fromisoformat(str(live_cert["not_after"])[:10])
+            live_nb = _date_only(live_cert.get("not_before")) if live_cert.get("not_before") else None
+            live_latest = {
+                "issuer": str(live_cert.get("issuer") or "live TLS certificate"),
+                "common_name": str(live_cert.get("common_name") or ""),
+                "not_before": live_nb,
+                "not_after": live_na,
+            }
+        except ValueError:
+            live_latest = None
+
+    if unexpired:
+        # newest ISSUED unexpired CT entry (max not_before) — ignores old outlier certificates
+        latest = max(unexpired, key=lambda c: ((c["not_before"] or date.min), c["not_after"]))
+        source = "ct"
+    elif live_latest is not None:
+        latest = live_latest
+        source = "live_tls_handshake"
+    else:
+        if error is not None or crt_rows is None:
+            detail = f"crt.sh unavailable ({error or 'no data'})"
+            if live_error:
+                detail += f"; live TLS handshake failed ({live_error})"
+            issues.append(
+                _issue(
+                    "TLS_UNAVAILABLE",
+                    "info",
+                    "tls",
+                    "TLS certificate summary unavailable",
+                    f"crt.sh did not answer and no live TLS handshake was available ({detail}); the TLS component is isolated and contributes 0 points.",
+                    "Re-run the audit later; crt.sh is best-effort and responses are cached.",
+                    0,
+                )
+            )
+            zero.update(
+                {
+                    "status": "unavailable",
+                    "checked": True,
+                    "verdict": "unknown",
+                    "source": None,
+                    "ct_data_partial": True,
+                    "message": f"TLS summary unavailable — {detail}.",
+                }
+            )
+            return zero, issues, 0
+
+        if len(crt_rows) == 0:
+            issues.append(
+                _issue(
+                    "TLS_NO_CERTIFICATES",
+                    "medium",
+                    "tls",
+                    "No certificates found in Certificate Transparency logs",
+                    "crt.sh returned no certificates for this domain or its subdomains. The site may not serve HTTPS, or the domain is new.",
+                    "If the domain serves HTTPS, check the certificate deployment; otherwise verify this is intentional.",
+                    8,
+                )
+            )
+            return (
+                {
+                    "status": "no_certificates",
+                    "checked": True,
+                    "certificate_count": 0,
+                    "unique_issuer_count": 0,
+                    "latest_expiry": None,
+                    "furthest_expiry": None,
+                    "latest_issued_at": None,
+                    "days_until_expiry": None,
+                    "latest_issuer": None,
+                    "latest_common_name": None,
+                    "issuers": [],
+                    "source": None,
+                    "ct_certificate_count": 0,
+                    "ct_data_partial": False,
+                    "verdict": "warn",
+                    "points": 8,
+                    "message": "No TLS certificates found in CT logs for this domain.",
+                },
+                issues,
+                8,
+            )
+
+        if not parsed:
+            zero.update(
+                {
+                    "status": "unavailable",
+                    "checked": True,
+                    "certificate_count": len(crt_rows),
+                    "verdict": "unknown",
+                    "source": None,
+                    "ct_data_partial": True,
+                    "message": "crt.sh records had no parseable not_after dates — TLS summary isolated.",
+                }
+            )
+            return zero, issues, 0
+
+        # CT rows exist but every one is expired: stale/partial CT data. Never report TLS_EXPIRED
+        # from these rows alone (google.com false positive reported by the reviewer).
+        newest_expired = max(parsed, key=lambda c: ((c["not_before"] or date.min), c["not_after"]))
+        newest_expiry = max(c["not_after"] for c in parsed)
+        detail = (
+            f"CT data partial: all {len(parsed)} CT certificates are expired on {as_of.isoformat()} "
+            f"(newest expiry {newest_expiry.isoformat()})"
+        )
+        if live_error:
+            detail += f"; live TLS handshake failed ({live_error})"
         issues.append(
             _issue(
                 "TLS_UNAVAILABLE",
                 "info",
                 "tls",
-                "crt.sh TLS summary unavailable",
-                f"crt.sh did not answer in time or returned an error ({error or 'no data'}); the TLS component is isolated and contributes 0 points.",
-                "Re-run the audit later or pass include_tls=true when crt.sh is responsive.",
+                "CT data partial — TLS certificate summary unavailable",
+                f"{detail}. The TLS component is isolated and contributes 0 points instead of reporting a false expiry.",
+                "Re-run the audit later; a live certificate or a fresh CT entry is required to judge expiry.",
                 0,
             )
         )
@@ -1437,85 +1657,24 @@ def evaluate_tls(
             {
                 "status": "unavailable",
                 "checked": True,
-                "verdict": "unknown",
-                "message": f"crt.sh unavailable — TLS summary isolated ({error or 'no data'}).",
-            }
-        )
-        return zero, issues, 0
-
-    if len(crt_rows) == 0:
-        issues.append(
-            _issue(
-                "TLS_NO_CERTIFICATES",
-                "medium",
-                "tls",
-                "No certificates found in Certificate Transparency logs",
-                "crt.sh returned no certificates for this domain or its subdomains. The site may not serve HTTPS, or the domain is new.",
-                "If the domain serves HTTPS, check the certificate deployment; otherwise verify this is intentional.",
-                8,
-            )
-        )
-        return (
-            {
-                "status": "no_certificates",
-                "checked": True,
-                "certificate_count": 0,
-                "unique_issuer_count": 0,
-                "latest_expiry": None,
-                "furthest_expiry": None,
-                "latest_issued_at": None,
-                "days_until_expiry": None,
-                "latest_issuer": None,
-                "latest_common_name": None,
-                "issuers": [],
-                "verdict": "warn",
-                "points": 8,
-                "message": "No TLS certificates found in CT logs for this domain.",
-            },
-            issues,
-            8,
-        )
-
-    parsed: list[dict[str, Any]] = []
-    for row in crt_rows:
-        if not isinstance(row, dict):
-            continue
-        nb = _date_only(row.get("not_before"))
-        na = _date_only(row.get("not_after"))
-        if na is None:
-            continue
-        parsed.append(
-            {
-                "issuer": str(row.get("issuer_name") or "unknown"),
-                "common_name": str(row.get("common_name") or ""),
-                "not_before": nb,
-                "not_after": na,
-            }
-        )
-
-    if not parsed:
-        zero.update(
-            {
-                "status": "unavailable",
-                "checked": True,
                 "certificate_count": len(crt_rows),
+                "latest_expiry": newest_expired["not_after"].isoformat(),
+                "days_until_expiry": (newest_expired["not_after"] - as_of).days,
+                "source": None,
+                "ct_certificate_count": len(crt_rows),
+                "ct_data_partial": True,
                 "verdict": "unknown",
-                "message": "crt.sh records had no parseable not_after dates — TLS summary isolated.",
+                "message": f"TLS summary unavailable — {detail}.",
             }
         )
         return zero, issues, 0
 
-    # The most recently ISSUED certificate (max not_before) represents the current deployment;
-    # max(not_after) alone can be skewed by outlier long-lived certs in CT logs.
-    issued_order = sorted(
-        parsed,
-        key=lambda c: ((c["not_before"] or date.min), c["not_after"]),
-        reverse=True,
-    )
-    latest = issued_order[0]
     days_until = (latest["not_after"] - as_of).days
     latest_issued = latest["not_before"]
-    furthest_expiry = max(c["not_after"] for c in parsed)
+    if parsed:
+        furthest_expiry = max(c["not_after"] for c in parsed)
+    else:
+        furthest_expiry = latest["not_after"]
 
     by_issuer: dict[str, dict[str, Any]] = {}
     for c in parsed:
@@ -1530,6 +1689,13 @@ def evaluate_tls(
         ):
             entry["latest_expiry"] = c["not_after"]
             entry["latest_issued_at"] = c["not_before"]
+    if not by_issuer:
+        by_issuer[latest["issuer"]] = {
+            "issuer": latest["issuer"],
+            "certificate_count": 1,
+            "latest_expiry": latest["not_after"],
+            "latest_issued_at": latest["not_before"],
+        }
     issuers = sorted(by_issuer.values(), key=lambda e: (-e["certificate_count"], e["issuer"]))
     issuers_out = [
         {
@@ -1541,6 +1707,7 @@ def evaluate_tls(
         for e in issuers[:10]
     ]
 
+    source_label = "CT-log" if source == "ct" else "live TLS"
     if days_until <= 0:
         status, points, verdict = "expired", 15, "fail"
         issues.append(
@@ -1548,13 +1715,13 @@ def evaluate_tls(
                 "TLS_EXPIRED",
                 "high",
                 "tls",
-                "Most recent certificate in CT logs is expired",
-                f"The certificate with the latest not_after ({latest['not_after'].isoformat()}, issuer {latest['issuer']}) expired {-days_until} days before the reference date.",
+                "TLS certificate is expired",
+                f"The {source_label} certificate ({latest['not_after'].isoformat()}, issuer {latest['issuer']}) expired {-days_until} days before the reference date.",
                 "Renew and deploy a current TLS certificate (automate with ACME/Let's Encrypt or your CA).",
                 15,
             )
         )
-        message = f"Latest CT-log certificate expired {-days_until} days ago."
+        message = f"{source_label} certificate expired {-days_until} days ago."
     elif days_until <= 7:
         status, points, verdict = "expiring_critical", 12, "fail"
         issues.append(
@@ -1563,12 +1730,12 @@ def evaluate_tls(
                 "high",
                 "tls",
                 "Certificate expires within 7 days",
-                f"The certificate with the latest not_after expires {days_until} days after the reference date (issuer {latest['issuer']}).",
+                f"The {source_label} certificate expires {days_until} days after the reference date (issuer {latest['issuer']}).",
                 "Renew and deploy the certificate now; verify automated renewal.",
                 12,
             )
         )
-        message = f"Latest CT-log certificate expires in {days_until} days."
+        message = f"{source_label} certificate expires in {days_until} days."
     elif days_until <= 14:
         status, points, verdict = "expiring_soon", 9, "warn"
         issues.append(
@@ -1577,12 +1744,12 @@ def evaluate_tls(
                 "medium",
                 "tls",
                 "Certificate expires within 14 days",
-                f"The certificate with the latest not_after expires {days_until} days after the reference date (issuer {latest['issuer']}).",
+                f"The {source_label} certificate expires {days_until} days after the reference date (issuer {latest['issuer']}).",
                 "Renew the certificate soon and verify automated renewal.",
                 9,
             )
         )
-        message = f"Latest CT-log certificate expires in {days_until} days."
+        message = f"{source_label} certificate expires in {days_until} days."
     elif days_until <= 30:
         status, points, verdict = "expiring_watch", 5, "warn"
         issues.append(
@@ -1591,20 +1758,20 @@ def evaluate_tls(
                 "low",
                 "tls",
                 "Certificate expires within 30 days",
-                f"The certificate with the latest not_after expires {days_until} days after the reference date (issuer {latest['issuer']}).",
+                f"The {source_label} certificate expires {days_until} days after the reference date (issuer {latest['issuer']}).",
                 "Confirm auto-renewal is in place.",
                 5,
             )
         )
-        message = f"Latest CT-log certificate expires in {days_until} days."
+        message = f"{source_label} certificate expires in {days_until} days."
     else:
         status, points, verdict = "ok", 0, "pass"
-        message = f"Latest CT-log certificate expires in {days_until} days (issuer {latest['issuer']})."
+        message = f"{source_label} certificate expires in {days_until} days (issuer {latest['issuer']})."
 
     summary = {
         "status": status,
         "checked": True,
-        "certificate_count": len(crt_rows),
+        "certificate_count": len(crt_rows) if crt_rows is not None else (1 if source == "live_tls_handshake" else 0),
         "unique_issuer_count": len(by_issuer),
         "latest_expiry": latest["not_after"].isoformat(),
         "furthest_expiry": furthest_expiry.isoformat(),
@@ -1613,6 +1780,9 @@ def evaluate_tls(
         "latest_issuer": latest["issuer"],
         "latest_common_name": latest["common_name"] or None,
         "issuers": issuers_out,
+        "source": source,
+        "ct_certificate_count": len(crt_rows) if crt_rows is not None else 0,
+        "ct_data_partial": ct_partial,
         "verdict": verdict,
         "points": points,
         "message": message,
@@ -1688,15 +1858,23 @@ def audit_domain(
             domain_exists = probe.get("Status") == 0
             break
 
-    # RDAP
+    # RDAP — always look up the registrable (organizational) domain: RDAP does not hold subdomains,
+    # and a 404 for a name that exists in public DNS usually means the TLD has no RDAP service
+    # (.de, .io, ...) → status "unavailable" with 0 points instead of a false DOMAIN_NOT_FOUND.
+    reg_domain = registrable_domain(domain)
     rdap: dict[str, Any] | None = None
     rdap_status: str
     try:
-        rdap = sc.rdap_domain(domain)
-        rdap_status = "registered" if rdap is not None else "not_found"
+        rdap = sc.rdap_domain(reg_domain)
+        if rdap is not None:
+            rdap_status = "registered"
+        elif domain_exists is False:
+            rdap_status = "not_found"
+        else:
+            rdap_status = "unavailable"
     except SourceError as exc:
         rdap_status = "unavailable"
-        lookup_errors.append({"source": "rdap.org", "query": rdap_url(domain), "error": str(exc)})
+        lookup_errors.append({"source": "rdap.org", "query": rdap_url(reg_domain), "error": str(exc)})
 
     # crt.sh (best effort)
     crt_rows: list[dict[str, Any]] | None = None
@@ -1711,8 +1889,17 @@ def audit_domain(
     txt_values = _txt_values(txt_res)
     dmarc_values = _txt_values(dmarc_res)
 
+    # DMARC inheritance: a subdomain without its own record uses the organizational domain's sp (or p)
+    inherited_dmarc: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+    base_dmarc, _ = evaluate_dmarc(dmarc_values)
+    if not base_dmarc["found"] and reg_domain != domain:
+        parent_dmarc_res = doh(f"_dmarc.{reg_domain}", "TXT")
+        parent_block, _ = evaluate_dmarc(_txt_values(parent_dmarc_res))
+        if parent_block["found"]:
+            inherited_dmarc = _inherited_dmarc_block(parent_block, parent_block["record"], reg_domain)
+
     email_auth, email_issues, email_pts = evaluate_email_auth(
-        txt_values, dmarc_values, bimi_values, bimi_selector, mx_res
+        txt_values, dmarc_values, bimi_values, bimi_selector, mx_res, inherited_dmarc=inherited_dmarc
     )
     caa, caa_issues = evaluate_caa(caa_res)
     dnssec, dnssec_issues, dnssec_pts = evaluate_dnssec(rdap, rdap_status)
@@ -1726,7 +1913,22 @@ def audit_domain(
     }
 
     registration, reg_issues, reg_pts = evaluate_registration(rdap, rdap_status, as_of, domain_exists)
+    registration["looked_up_domain"] = reg_domain
+    registration["is_subdomain"] = reg_domain != domain
+
     tls_summary, tls_issues, tls_pts = evaluate_tls(crt_rows, as_of, include_tls, tls_error)
+    if include_tls and domain_exists is not False and tls_summary.get("status") in ("unavailable", "no_certificates"):
+        # crt.sh failed/empty or CT data is stale → direct TLS handshake fallback (cached)
+        live_cert: dict[str, Any] | None = None
+        live_error: str | None = None
+        try:
+            live_cert = sc.tls_certificate(domain)
+        except SourceError as exc:
+            live_error = str(exc)
+            lookup_errors.append({"source": "tls_handshake", "query": f"{domain}:443", "error": live_error})
+        tls_summary, tls_issues, tls_pts = evaluate_tls(
+            crt_rows, as_of, include_tls, tls_error, live_cert=live_cert, live_error=live_error
+        )
 
     issues: list[dict[str, Any]] = []
     if domain_exists is False:
@@ -1779,9 +1981,12 @@ def audit_domain(
     evidence = {
         "sources": list(SOURCE_NAMES),
         "dns_queries": dns_queries,
-        "rdap_url": rdap_url(domain),
+        "rdap_url": rdap_url(reg_domain),
+        "rdap_lookup_domain": reg_domain,
         "rdap_status": rdap_status,
         "crt_sh_url": crt_sh_url(domain) if include_tls else None,
+        "tls_source": tls_summary.get("source"),
+        "tls_handshake_requests": sc.tls_handshakes,
         "lookup_errors": lookup_errors,
         "dns_records": {
             "ns": [v.rstrip(".").lower() for v in _answers(ns_res, TYPE_NS)][:10],
@@ -1858,19 +2063,23 @@ def email_auth_check(sc: SourceClient, domain_raw: str) -> dict[str, Any]:
             bimi_selector = "default._bimi"
     mx_res = doh(domain, "MX")
 
+    dmarc_values = _txt_values(dmarc_res)
+    reg_domain = registrable_domain(domain)
+    inherited_dmarc: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+    base_dmarc, _ = evaluate_dmarc(dmarc_values)
+    if not base_dmarc["found"] and reg_domain != domain:
+        parent_dmarc_res = doh(f"_dmarc.{reg_domain}", "TXT")
+        parent_block, _ = evaluate_dmarc(_txt_values(parent_dmarc_res))
+        if parent_block["found"]:
+            inherited_dmarc = _inherited_dmarc_block(parent_block, parent_block["record"], reg_domain)
+
     email_auth, issues, points = evaluate_email_auth(
-        _txt_values(txt_res), _txt_values(dmarc_res), bimi_values, bimi_selector, mx_res
+        _txt_values(txt_res), dmarc_values, bimi_values, bimi_selector, mx_res, inherited_dmarc=inherited_dmarc
     )
     issues = _sort_issues(issues)
     spoofing_score = round(points / MAX_POINTS["email_auth"] * 100)
-    if spoofing_score <= 15:
-        spoofing_level = "low"
-    elif spoofing_score <= 35:
-        spoofing_level = "moderate"
-    elif spoofing_score <= 60:
-        spoofing_level = "elevated"
-    else:
-        spoofing_level = "high"
+    # use exactly the same spoofing_risk value that is reported inside email_auth (avoids low/moderate mismatch)
+    spoofing_level = email_auth["spoofing_risk"]
 
     return {
         "domain": domain,

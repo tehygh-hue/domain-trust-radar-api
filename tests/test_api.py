@@ -31,6 +31,18 @@ def fixture(name: str) -> Any:
     return json.loads((FIX / f"{name}.json").read_text(encoding="utf-8"))
 
 
+def fake_tls_probe(domain: str) -> dict[str, Any]:
+    """Deterministic direct-TLS fallback probe for mocked audits (no network)."""
+    if domain == "google.com":
+        return {
+            "not_after": "2027-02-22",
+            "issuer": "Google Trust Services",
+            "common_name": "google.com",
+            "source": "live_tls_handshake",
+        }
+    raise SourceError(f"mock live TLS handshake unavailable for {domain}")
+
+
 # --------------------------------------------------------------------------- #
 # mock routers
 # --------------------------------------------------------------------------- #
@@ -252,7 +264,7 @@ def client_factory():
         def override():
             http = httpx.Client(transport=httpx.MockTransport(handler), timeout=10.0, follow_redirects=True)
             try:
-                yield SourceClient(http, cache=TTLCache())
+                yield SourceClient(http, cache=TTLCache(), tls_probe=fake_tls_probe)
             finally:
                 http.close()
 
@@ -615,10 +627,14 @@ def test_tls_expiry_thresholds():
         ("2027-01-23T00:00:00", 31, "ok", 0, None),
     ]
     for na, expected_days, status, pts, code in cases:
-        rows = crt_rows([("2026-01-01T00:00:00", na, "CA X")])
-        tls, issues, p = A.evaluate_tls(rows, TODAY, True, None)
+        # Expiry thresholds are evaluated from the live certificate (or the newest unexpired CT entry).
+        # An expired CT-only row is stale data -> unavailable, not TLS_EXPIRED (tested separately).
+        tls, issues, p = A.evaluate_tls(
+            [], TODAY, True, None, live_cert={"not_after": na[:10], "issuer": "CA X", "common_name": "example.com"}
+        )
         assert tls["days_until_expiry"] == expected_days, na
         assert tls["status"] == status and tls["points"] == pts == p
+        assert tls["source"] == "live_tls_handshake"
         if code:
             assert code in [i["code"] for i in issues]
         else:
@@ -659,6 +675,191 @@ def test_tls_no_certificates_unavailable_skipped():
 
     unparseable, issues, pts = A.evaluate_tls([{"not_after": "garbage"}], TODAY, True, None)
     assert unparseable["status"] == "unavailable" and pts == 0
+
+
+# --------------------------------------------------------------------------- #
+# reviewer-note regression tests (2026-12-24): SPF +, DMARC inheritance, RDAP, TLS
+# --------------------------------------------------------------------------- #
+def test_registrable_domain_extraction():
+    assert A.registrable_domain("mail.google.com") == "google.com"
+    assert A.registrable_domain("docs.github.com") == "github.com"
+    assert A.registrable_domain("github.com") == "github.com"
+    assert A.registrable_domain("a.b.example.co.uk") == "example.co.uk"
+    assert A.registrable_domain("spiegel.de") == "spiegel.de"
+    assert A.registrable_domain("vercel.io") == "vercel.io"
+
+
+def test_spf_plus_qualifier_include_parsing():
+    bbc = "v=spf1 +include:spf.sis.bbc.co.uk +include:spf.messagelabs.com -all"
+    bl, issues = A.evaluate_spf([bbc])
+    assert bl["includes"] == ["spf.sis.bbc.co.uk", "spf.messagelabs.com"]
+    assert bl["lookup_count_estimate"] == 2
+    assert bl["points"] == 0 and bl["verdict"] == "pass" and bl["policy_strength"] == "strict"
+    assert issues == []
+
+    many = "v=spf1 " + " ".join(f"+include:s{i}.example" for i in range(11)) + " -all"
+    bl2, iss2 = A.evaluate_spf([many])
+    assert bl2["includes"][0] == "s0.example"
+    assert bl2["lookup_count_estimate"] == 11
+    assert "SPF_LOOKUP_LIMIT_EXCEEDED" in [i["code"] for i in iss2]
+    assert bl2["points"] == 4
+
+
+def test_tls_prefers_newest_unexpired_ct_entry_and_stale_ct_is_unavailable():
+    rows = crt_rows(
+        [
+            ("2026-12-20T00:00:00", "2026-12-22T00:00:00", "Expired Later"),
+            ("2026-12-01T00:00:00", "2027-01-01T00:00:00", "Unexpired Older"),
+        ]
+    )
+    tls, issues, pts = A.evaluate_tls(rows, TODAY, True, None)
+    assert tls["status"] == "expiring_soon" and tls["latest_issuer"] == "Unexpired Older"
+    assert tls["days_until_expiry"] == 9 and tls["points"] == 9 and tls["source"] == "ct"
+
+    tls2, iss2, pts2 = A.evaluate_tls(
+        crt_rows([("2026-01-01T00:00:00", "2026-12-22T00:00:00", "Old")]), TODAY, True, None
+    )
+    assert tls2["status"] == "unavailable" and pts2 == 0 and tls2["verdict"] == "unknown"
+    assert tls2["ct_data_partial"] is True and tls2["source"] is None
+    assert [i["code"] for i in iss2] == ["TLS_UNAVAILABLE"]
+
+    tls3, iss3, pts3 = A.evaluate_tls(
+        crt_rows([("2026-01-01T00:00:00", "2026-12-22T00:00:00", "Old")]),
+        TODAY,
+        True,
+        None,
+        live_cert={"not_after": "2027-02-22", "issuer": "GTS"},
+    )
+    assert tls3["status"] == "ok" and tls3["source"] == "live_tls_handshake"
+    assert tls3["latest_expiry"] == "2027-02-22" and pts3 == 0 and iss3 == []
+
+
+def _subdomain_handler(apex: str, slug: str, sub: str):
+    base = Recorder()
+    dns_fix = fixture(f"dns_{slug}")
+    sub_fqdn = f"{sub}.{apex}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "dns.google":
+            name = request.url.params.get("name", "")
+            rtype = request.url.params.get("type", "")
+            if name == f"_dmarc.{sub_fqdn}":
+                return httpx.Response(200, json={"Status": 3})
+            if name == sub_fqdn and f"{apex}|{rtype}" in dns_fix:
+                return httpx.Response(200, json=dns_fix[f"{apex}|{rtype}"])
+            if name in (f"_bimi.{sub_fqdn}", f"default._bimi.{sub_fqdn}"):
+                return httpx.Response(200, json={"Status": 3})
+        return base(request)
+
+    return handler
+
+
+def test_email_auth_check_subdomain_dmarc_inherits_sp(client_factory):
+    client = client_factory(_subdomain_handler("github.com", "github", "docs"))
+    r = client.get("/v1/email-auth-check", params={"domain": "docs.github.com"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    dm = body["email_auth"]["dmarc"]
+    assert dm["inherited"] is True
+    assert dm["inherited_from"] == "github.com"
+    assert dm["policy_source"] == "sp"
+    assert dm["policy"] == "reject" and dm["points"] == 0 and dm["verdict"] == "pass"
+    assert dm["parent_policy"] == "quarantine" and dm["parent_subdomain_policy"] == "reject"
+    assert "inherited from github.com" in dm["message"]
+    assert "DMARC_MISSING" not in [i["code"] for i in body["issues"]]
+    assert body["email_auth"]["grade"] != "F"
+    assert body["email_spoofing_risk_score"] < 50
+    assert body["email_spoofing_risk"] == body["email_auth"]["spoofing_risk"]
+    assert any(q["name"] == "_dmarc.github.com" for q in body["evidence"]["dns_queries"])
+
+
+def test_email_auth_check_subdomain_dmarc_inherits_p(client_factory):
+    client = client_factory(_subdomain_handler("google.com", "google", "mail"))
+    body = client.get("/v1/email-auth-check", params={"domain": "mail.google.com"}).json()
+    dm = body["email_auth"]["dmarc"]
+    assert dm["inherited"] is True and dm["inherited_from"] == "google.com"
+    assert dm["policy_source"] == "p" and dm["policy"] == "reject" and dm["points"] == 0
+    assert dm["verdict"] == "pass"
+    assert body["email_auth"]["grade"] == "B"
+    assert body["email_auth"]["status"] == "strong"
+    assert "DMARC_MISSING" not in [i["code"] for i in body["issues"]]
+    assert body["email_spoofing_risk"] == body["email_auth"]["spoofing_risk"]
+
+
+def test_domain_audit_subdomain_inherits_dmarc_and_registrable_rdap(client_factory):
+    client = client_factory(_subdomain_handler("github.com", "github", "docs"))
+    body = _audit(client, domain="docs.github.com")
+    dm = body["email_auth"]["dmarc"]
+    assert dm["inherited"] is True and dm["inherited_from"] == "github.com"
+    assert dm["policy_source"] == "sp" and dm["policy"] == "reject" and dm["points"] == 0
+    # RDAP is queried for the registrable domain, not the subdomain
+    reg = body["registration"]
+    assert reg["status"] == "registered"
+    assert reg["looked_up_domain"] == "github.com"
+    assert reg["is_subdomain"] is True
+    assert body["evidence"]["rdap_url"] == "https://rdap.org/domain/github.com"
+    assert "DOMAIN_NOT_FOUND" not in [i["code"] for i in body["issues"]]
+
+
+@pytest.mark.parametrize("dom", ["spiegel.de", "vercel.io"])
+def test_registered_domain_without_rdap_tld_is_unavailable_not_not_found(client_factory, dom):
+    handler = SyntheticDomain(dom, rdap_status=404, a=["1.2.3.4"], mx=[], crt=[])
+    client = client_factory(handler)
+    body = _audit(client, domain=dom)
+    reg = body["registration"]
+    assert reg["status"] == "unavailable"
+    assert reg["points"] == 0 and reg["verdict"] == "unknown"
+    assert reg["looked_up_domain"] == dom
+    codes = [i["code"] for i in body["issues"]]
+    assert "DOMAIN_NOT_FOUND" not in codes
+    assert "RDAP_UNAVAILABLE" in codes
+
+
+def test_crt_sh_failure_uses_live_tls_handshake(client_factory):
+    rec = Recorder(overrides=[(lambda r: r.url.host == "crt.sh", httpx.Response(502, text="bad gateway"))])
+    client = client_factory(rec)
+    body = _audit(client, domain="google.com")
+    tls = body["tls_summary"]
+    assert tls["status"] == "ok" and tls["source"] == "live_tls_handshake"
+    assert tls["latest_expiry"] == "2027-02-22" and tls["days_until_expiry"] == 61 and tls["points"] == 0
+    assert body["evidence"]["tls_source"] == "live_tls_handshake"
+    assert body["evidence"]["tls_handshake_requests"] == 1
+    assert any(e["source"] == "crt.sh" for e in body["evidence"]["lookup_errors"])
+    assert "TLS_UNAVAILABLE" not in [i["code"] for i in body["issues"]]
+    assert body["trust_risk_score"] == 17
+
+
+def test_batch_audit_google_not_tls_expired(api):
+    r = api.get("/v1/batch-audit", params={"domains": "google.com", "as_of": AS_OF})
+    assert r.status_code == 200, r.text
+    item = r.json()["items"][0]
+    assert item["tls_status"] == "ok"
+    assert "TLS_EXPIRED" not in [i["code"] for i in item["top_issues"]]
+    assert item["trust_risk_score"] == 17
+
+
+def test_source_client_tls_certificate_cache_and_error():
+    calls: list[str] = []
+
+    def probe(domain: str) -> dict[str, Any]:
+        calls.append(domain)
+        return {"not_after": "2027-01-01", "issuer": "CA X", "common_name": domain}
+
+    http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
+    try:
+        sc = SourceClient(http, cache=TTLCache(), tls_probe=probe)
+        a = sc.tls_certificate("example.com")
+        b = sc.tls_certificate("example.com")
+        assert a == b and calls == ["example.com"] and sc.tls_handshakes == 1
+
+        def bad(domain: str) -> dict[str, Any]:
+            raise SourceError("handshake boom")
+
+        sc2 = SourceClient(http, cache=TTLCache(), tls_probe=bad)
+        with pytest.raises(SourceError):
+            sc2.tls_certificate("down.example")
+    finally:
+        http.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -712,6 +913,24 @@ def test_openapi_operation_ids(api):
         "as_of",
     }
     assert _qparams("/v1/email-auth-check") == {"domain"}
+
+
+def test_openapi_response_examples(api):
+    spec = api.get("/openapi.json").json()
+    for path, methods in spec["paths"].items():
+        for method, info in methods.items():
+            if method not in ("get", "post"):
+                continue
+            content = info["responses"]["200"]["content"]["application/json"]
+            assert "example" in content, (path, method)
+            assert isinstance(content["example"], dict)
+    ex = spec["paths"]["/v1/email-auth-check"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+    assert ex["domain"] == "github.com"
+    assert ex["email_spoofing_risk"] == "moderate"
+    assert ex["email_auth_grade"] == "B"
+    assert ex["email_auth_status"] == "partial"
+    audit_ex = spec["paths"]["/v1/domain-audit"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+    assert audit_ex["registration"]["looked_up_domain"] == "github.com"
 
 
 def test_proxy_secret_enforced_when_configured(api, monkeypatch):
@@ -863,9 +1082,16 @@ def test_domain_audit_google(api):
     assert body["dns_security"]["dnssec"]["status"] == "unsigned"
     assert body["registration"]["days_until_expiry"] == 631
     assert body["registration"]["registrar"] == "MarkMonitor Inc."
-    # fixture ct rows are older certs → expired TLS status on the reference date
-    assert body["tls_summary"]["status"] == "expired"
-    assert body["trust_risk_score"] == 32 and body["risk_band"] == "low"
+    # fixture CT rows are old/expired certs -> stale CT data -> live TLS handshake fallback (fake probe: 2027-02-22)
+    tls = body["tls_summary"]
+    assert tls["status"] == "ok" and tls["source"] == "live_tls_handshake"
+    assert tls["latest_expiry"] == "2027-02-22" and tls["days_until_expiry"] == 61
+    assert tls["ct_data_partial"] is True and tls["ct_certificate_count"] == 40
+    codes = [i["code"] for i in body["issues"]]
+    assert "TLS_EXPIRED" not in codes and "TLS_UNAVAILABLE" not in codes
+    assert body["evidence"]["tls_source"] == "live_tls_handshake"
+    # 5 email + 12 DNSSEC unsigned + 0 CAA + 0 registration + 0 TLS
+    assert body["trust_risk_score"] == 17 and body["risk_band"] == "minimal"
 
 
 def test_domain_audit_include_tls_false(api):
@@ -1066,7 +1292,7 @@ def test_audit_score_capped_at_100():
     def override():
         http = httpx.Client(transport=httpx.MockTransport(handler), timeout=10.0, follow_redirects=True)
         try:
-            yield SourceClient(http, cache=TTLCache())
+            yield SourceClient(http, cache=TTLCache(), tls_probe=fake_tls_probe)
         finally:
             http.close()
 
@@ -1079,8 +1305,10 @@ def test_audit_score_capped_at_100():
     assert body["email_auth"]["points"] == 45
     assert body["dns_security"]["points"] == 20
     assert body["registration"]["points"] == 20
-    assert body["tls_summary"]["points"] == 15
-    assert body["trust_risk_score"] == 100 and body["risk_band"] == "critical"
+    # expired CT-only rows + no live handshake -> unavailable 0 (never TLS_EXPIRED from stale CT data)
+    assert body["tls_summary"]["status"] == "unavailable"
+    assert body["tls_summary"]["points"] == 0
+    assert body["trust_risk_score"] == 85 and body["risk_band"] == "critical"
 
 
 def test_audit_default_bimi_selector_is_used(client_factory):
@@ -1308,7 +1536,8 @@ def test_email_auth_check_github_fast_path(api, client_factory):
 def test_email_auth_check_google_and_example(api):
     body = api.get("/v1/email-auth-check", params={"domain": "google.com"}).json()
     assert body["email_spoofing_risk_score"] == 11  # round(5/45*100)
-    assert body["email_spoofing_risk"] == "low"
+    # top-level risk now matches email_auth.spoofing_risk (ratio-based, reviewer note)
+    assert body["email_spoofing_risk"] == body["email_auth"]["spoofing_risk"] == "moderate"
     assert body["email_auth_grade"] == "B"
     assert body["email_auth_status"] == "strong"
     assert body["email_auth"]["dmarc"]["policy"] == "reject"

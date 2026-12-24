@@ -23,9 +23,12 @@ short TTL. Nothing is stored server-side.
 from __future__ import annotations
 
 import os
+import socket
+import ssl
 import threading
 import time
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Callable
 
 import httpx
 
@@ -96,6 +99,45 @@ def clear_cache() -> None:
     _CACHE.clear()
 
 
+def default_tls_probe(domain: str, timeout: float | None = None) -> dict[str, Any]:
+    """Direct TLS handshake fallback when crt.sh is unavailable or its CT rows are stale.
+
+    Returns the live leaf certificate's ``not_after`` (YYYY-MM-DD), issuer and common name.
+    Raises :class:`SourceError` when the handshake fails.
+    """
+    wait = timeout if timeout is not None else _env_float("TLS_HANDSHAKE_TIMEOUT_SECONDS", 5.0)
+    ctx = ssl.create_default_context()
+    try:
+        with socket.create_connection((domain, 443), timeout=wait) as sock:
+            with ctx.wrap_socket(sock, server_hostname=domain) as ssock:
+                cert = ssock.getpeercert()
+    except Exception as exc:  # noqa: BLE001 - network/SSL errors are all fallback failures
+        raise SourceError(f"live TLS handshake failed for '{domain}': {exc.__class__.__name__}: {exc}") from exc
+    not_after_raw = cert.get("notAfter") if isinstance(cert, dict) else None
+    if not not_after_raw:
+        raise SourceError(f"live TLS handshake for '{domain}' returned no certificate expiry.")
+    try:
+        not_after = datetime.fromtimestamp(ssl.cert_time_to_seconds(not_after_raw), tz=timezone.utc).date().isoformat()
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise SourceError(f"live TLS handshake for '{domain}' returned an unparseable expiry: {not_after_raw!r}") from exc
+    issuer_parts = []
+    for rdn in cert.get("issuer", ()) or ():
+        for key, value in rdn:
+            if key in ("organizationName", "commonName"):
+                issuer_parts.append(str(value))
+    subject_cn = None
+    for rdn in cert.get("subject", ()) or ():
+        for key, value in rdn:
+            if key == "commonName":
+                subject_cn = str(value)
+    return {
+        "not_after": not_after,
+        "issuer": ", ".join(issuer_parts) or "live TLS certificate",
+        "common_name": subject_cn or domain,
+        "source": "live_tls_handshake",
+    }
+
+
 def rdap_url(domain: str) -> str:
     return f"{RDAP_BASE}/{domain}"
 
@@ -117,14 +159,21 @@ def _short_error(resp: httpx.Response) -> str:
 class SourceClient:
     """httpx-backed client for dns.google, rdap.org and crt.sh, with TTL cache + counters."""
 
-    def __init__(self, http: httpx.Client, cache: TTLCache | None = None) -> None:
+    def __init__(
+        self,
+        http: httpx.Client,
+        cache: TTLCache | None = None,
+        tls_probe: Callable[[str], dict[str, Any]] | None = None,
+    ) -> None:
         self.http = http
         self.cache = cache if cache is not None else _CACHE
+        self._tls_probe = tls_probe or default_tls_probe
         self._lock = threading.Lock()
         self.requests = 0  # upstream HTTP calls actually sent
         self.doh_requests = 0
         self.rdap_requests = 0
         self.crt_requests = 0
+        self.tls_handshakes = 0
         self.cache_hits = 0
         self.errors = 0
         self.retries = 0
@@ -331,3 +380,30 @@ class SourceClient:
         rows = [row for row in data if isinstance(row, dict)]
         self.cache.set(key, rows, _env_float("CRT_SH_TTL_SECONDS", 900.0))
         return rows
+
+    # ------------------------------------------------------------------ #
+    # Direct TLS handshake fallback (when crt.sh is down or CT rows are stale)
+    # ------------------------------------------------------------------ #
+    def tls_certificate(self, domain: str) -> dict[str, Any]:
+        key = ("tls", domain)
+        cached = self.cache.get(key)
+        if cached is not _MISSING:
+            with self._lock:
+                self.cache_hits += 1
+            return cached
+        try:
+            cert = self._tls_probe(domain)
+        except SourceError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalize probe failures
+            with self._lock:
+                self.errors += 1
+            raise SourceError(f"live TLS handshake failed for '{domain}': {exc.__class__.__name__}: {exc}") from exc
+        if not isinstance(cert, dict) or not cert.get("not_after"):
+            with self._lock:
+                self.errors += 1
+            raise SourceError(f"live TLS handshake for '{domain}' returned an unusable certificate record.")
+        with self._lock:
+            self.tls_handshakes += 1
+        self.cache.set(key, cert, _env_float("TLS_HANDSHAKE_TTL_SECONDS", 900.0))
+        return cert
