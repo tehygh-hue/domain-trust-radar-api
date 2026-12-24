@@ -7,14 +7,14 @@
       "name": "Domain & Email Trust Posture Audit API"
     },
     "license": {
-      "name": "Commercial API - RapidAPI / API.market listing"
+      "name": "Commercial API - API.market listing"
     },
     "version": "1.0.0"
   },
   "servers": [
     {
       "url": "/",
-      "description": "Current host (RapidAPI / API.market gateway or direct deployment)"
+      "description": "Current host (API.market gateway or direct deployment)"
     }
   ],
   "paths": {
@@ -145,22 +145,6 @@
               "title": "As Of"
             },
             "description": "Reference date for registration-expiry and certificate-expiry D-day math (YYYY-MM-DD). Default: today (UTC)."
-          },
-          {
-            "name": "X-RapidAPI-Proxy-Secret",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Rapidapi-Proxy-Secret"
-            }
           }
         ],
         "responses": {
@@ -351,22 +335,6 @@
               "title": "As Of"
             },
             "description": "Reference date for expiry D-day math (YYYY-MM-DD). Default: today (UTC)."
-          },
-          {
-            "name": "X-RapidAPI-Proxy-Secret",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Rapidapi-Proxy-Secret"
-            }
           }
         ],
         "responses": {
@@ -446,22 +414,6 @@
               "title": "Domain"
             },
             "description": "Public domain name to check (no scheme/port/path), e.g. `github.com`. IDN is converted to punycode."
-          },
-          {
-            "name": "X-RapidAPI-Proxy-Secret",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Rapidapi-Proxy-Secret"
-            }
           }
         ],
         "responses": {
@@ -590,3 +542,4 @@
     }
   ]
 }
+

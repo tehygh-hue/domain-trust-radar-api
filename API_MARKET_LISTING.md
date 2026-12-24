@@ -1,5 +1,7 @@
 # API.market Listing — Domain & Email Trust Posture Audit API
 
+> Status (2026-12-25): submitted to API.market — **In Review** (re-submitted 2026-12-24). Active plans: **Free trial** $0 · 100 calls / 7 days (HARD) · **Pro** $19/mo · 1,000 · **Ultra** $49/mo · 5,000. Live health: https://domain-trust-radar-api.onrender.com/health · Catalog: https://tehygh-hue.github.io/b2b-api-mcp-hub/#domain-trust-radar
+
 English listing copy for API.market (20% fee, same-day payout, auto-generated MCP endpoint from OpenAPI).
 
 ## Listing fields
@@ -70,7 +72,7 @@ An agent can ask *"audit example.com and fail CI if the risk band is high or cri
 
 | Plan | Price | Quota | Notes |
 | --- | --- | --- | --- |
-| **Free** | $0 / mo | 20 requests / month | Evaluation, single domain lookups |
+| **Free trial** | $0 | 100 calls / 7 days (HARD) | Evaluation, single domain lookups |
 | **Pro** | $19 / mo | 1,000 requests / month | Weekly domain audits, CI jobs, bots |
 | **Ultra** | $49 / mo | 5,000 requests / month | Daily agent polling, MSP/multi-domain audits |
 
@@ -217,7 +219,7 @@ tls (15): latest-issued CT cert expired 15 · ≤7 d 12 · ≤14 d 9 · ≤30 d 
 2. Upload `docs/openapi.json` to API.market.
 3. Set the base URL to your Render service URL; add `X-RapidAPI-Proxy-Secret` only if you set `RAPIDAPI_PROXY_SECRET` on the server.
 4. Check that API.market auto-generated the MCP endpoint and exposes the 5 tools (`health_check`, `service_index`, `domain_trust_audit`, `domain_trust_batch_audit`, `domain_email_auth_check`).
-5. Create the plans (Free 20/mo · Pro $19 1,000/mo · Ultra $49 5,000/mo).
+5. Create the plans (Free trial $0 · 100 calls / 7 days HARD limit · Pro $19 1,000/mo · Ultra $49 5,000/mo).
 6. Test each endpoint from the console (e.g. `GET /v1/domain-audit?domain=github.com`, `GET /v1/batch-audit?domains=github.com,example.com`, `GET /v1/email-auth-check?domain=github.com`).
 
 ## Notes

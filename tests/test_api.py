@@ -899,7 +899,7 @@ def test_openapi_operation_ids(api):
     # parameter names
     def _qparams(path):
         params = schema["paths"][path]["get"]["parameters"]
-        assert any(p["name"] == "X-RapidAPI-Proxy-Secret" and p["in"] == "header" for p in params)
+        assert not any(p["name"] == "X-RapidAPI-Proxy-Secret" for p in params)
         return {p["name"] for p in params if p["in"] == "query"}
 
     assert _qparams("/v1/domain-audit") == {"domain", "include_tls", "as_of"}

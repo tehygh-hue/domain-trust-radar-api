@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Iterator
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
 from . import API_NAME, __version__
 from .audit import (
@@ -199,8 +199,8 @@ app = FastAPI(
     redoc_url="/redoc",
     openapi_url="/openapi.json",
     contact={"name": "Domain & Email Trust Posture Audit API"},
-    license_info={"name": "Commercial API - RapidAPI / API.market listing"},
-    servers=[{"url": "/", "description": "Current host (RapidAPI / API.market gateway or direct deployment)"}],
+    license_info={"name": "Commercial API - API.market listing"},
+    servers=[{"url": "/", "description": "Current host (API.market gateway or direct deployment)"}],
     openapi_tags=[
         {"name": "health", "description": "Liveness and service info"},
         {"name": "domain-audit", "description": "Full trust posture audit for one domain"},
@@ -210,19 +210,19 @@ app = FastAPI(
 )
 
 
-def verify_proxy_secret(
-    x_rapidapi_proxy_secret: str | None = Header(default=None, alias="X-RapidAPI-Proxy-Secret"),
-) -> None:
+def verify_proxy_secret(request: Request) -> None:
     """Optional RapidAPI gateway check.
 
     When ``RAPIDAPI_PROXY_SECRET`` is set in the environment, business endpoints require the
     matching ``X-RapidAPI-Proxy-Secret`` header (RapidAPI sends it automatically).
-    When the variable is unset the check is disabled.
+    When the variable is unset the check is disabled. The header is read from the raw
+    request so it does not appear as an input parameter in the public OpenAPI schema.
     """
     expected = os.environ.get("RAPIDAPI_PROXY_SECRET")
     if not expected:
         return
-    if not x_rapidapi_proxy_secret or x_rapidapi_proxy_secret != expected:
+    supplied = request.headers.get("X-RapidAPI-Proxy-Secret")
+    if not supplied or supplied != expected:
         raise HTTPException(status_code=401, detail="Invalid or missing X-RapidAPI-Proxy-Secret header.")
 
 
